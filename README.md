@@ -13,10 +13,21 @@ Official project manager and toolchain installer for the Lunso programming langu
   - `lunso new <name>` / `lunso init [name]`
   - `lunso build` / `lunso run` / `lunso check`
 
-## Build & Test
+## Quick Install
+
+Download the latest `lunso-linux-x86_64` binary from [Releases](https://github.com/lunso-lang/lunso/releases) and run:
 
 ```sh
-make
-make test
+chmod +x lunso-linux-x86_64
+./lunso-linux-x86_64 install --add-to-path
+```
+
+## Build & Test
+
+Requires `lunsoc >= 0.6.2`, `qbe >= 1.3`, `cc`, `make`, and `python3`:
+
+```sh
+make LUNSO=/path/to/lunsoc
+make test LUNSO=/path/to/lunsoc
 make install
 ```

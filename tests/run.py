@@ -19,8 +19,6 @@ class TestLunsoCli(unittest.TestCase):
         env = os.environ.copy()
         if LUNSOC_BIN.exists():
             env["LUNSO"] = str(LUNSOC_BIN)
-        env.pop("LUNSO_STD_DIR", None)
-        env.pop("LUNSO_STD_OBJ", None)
 
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp)

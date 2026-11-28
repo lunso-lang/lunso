@@ -1,0 +1,316 @@
+import std.file
+import std.fs
+import std.io
+import std.json
+import std.mem
+import std.os
+import std.path
+import std.str
+
+const LUNSOC_API: []const u8 = "https://api.github.com/repos/lunso-lang/lunsoc/releases/latest"
+const LUNSOC_DL: []const u8 = "https://github.com/lunso-lang/lunsoc/releases/download/"
+const LSP_API: []const u8 = "https://api.github.com/repos/Funcieq/lunso-lsp/releases/latest"
+
+pub fun find_in_path(arena: *mem.Arena, bin_name: []u8): []u8 {
+    if len(bin_name) == 0 { return "" }
+    if str.index_of(bin_name, '/') >= 0 {
+        if fs.exists(bin_name) { return bin_name }
+        return ""
+    }
+    var path_env: []u8
+    if os.getenv("PATH", arena, &path_env) != 0 || len(path_env) == 0 {
+        return ""
+    }
+    var n = len(path_env)
+    var start: i64 = 0
+    for var i: i64 = 0; i <= n; i += 1 {
+        if i == n || path_env[i] == ':' {
+            var dir = path_env[start..i]
+            if len(dir) > 0 {
+                var cand = path.join(arena, dir, bin_name)
+                if fs.exists(cand) { return cand }
+            }
+            start = i + 1
+        }
+    }
+    return ""
+}
+
+fun fetch_latest_tag(arena: *mem.Arena, api_url: []const u8, tmp_json: []const u8): []u8 {
+    var args: [6][]u8 = ["curl", "-fsSL", "-H", "Accept: application/vnd.github+json", api_url, "-o"]
+    var cmd: [7][]u8 = [args[0], args[1], args[2], args[3], args[4], args[5], tmp_json]
+    if os.run("curl", cmd[0..7]) != 0 {
+        return ""
+    }
+    var raw = fs.read_file(tmp_json, arena) or { return "" }
+    _ = fs.remove_file(tmp_json)
+    var doc = json.parse(arena, raw) or { return "" }
+    var tag: []u8 = ""
+    if !json.get_str(doc, "tag_name", &tag) {
+        return ""
+    }
+    return tag
+}
+
+fun path_contains_dir(path_env: []u8, dir: []u8): bool {
+    var n = len(path_env)
+    var start: i64 = 0
+    for var i: i64 = 0; i <= n; i += 1 {
+        if i == n || path_env[i] == ':' {
+            if path_env[start..i] == dir { return true }
+            start = i + 1
+        }
+    }
+    return false
+}
+
+pub fun ensure_path_in_shell(arena: *mem.Arena, home_override: []u8): i32 {
+    var home = home_override
+    if len(home) == 0 {
+        if os.getenv("HOME", arena, &home) != 0 || len(home) == 0 {
+            io.eprintln("lunso: HOME is not set")
+            return 1
+        }
+    }
+    var shell: []u8 = ""
+    _ = os.getenv("SHELL", arena, &shell)
+    var base = path.basename(shell)
+
+    var rc_path: []u8
+    var line: []u8
+    if base == "fish" {
+        var fish_dir = path.join(arena, home, ".config/fish")
+        fs.create_dir_all(fish_dir) or {}
+        rc_path = path.join(arena, fish_dir, "config.fish")
+        line = "\n# Added by lunso\nfish_add_path ~/.local/bin\n"
+    } else if base == "zsh" {
+        rc_path = path.join(arena, home, ".zshrc")
+        line = "\n# Added by lunso\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+    } else {
+        rc_path = path.join(arena, home, ".bashrc")
+        line = "\n# Added by lunso\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
+    }
+
+    var existing: []u8 = ""
+    if fs.exists(rc_path) {
+        existing = fs.read_file(rc_path, arena) or ""
+    }
+    if str.contains(existing, ".local/bin") {
+        io.printfln("PATH already configured in {}", rc_path)
+        return 0
+    }
+    var updated = str.concat(arena, existing, line)
+    fs.write_file(rc_path, updated) or err {
+        io.eprint("lunso: failed to update shell config: ")
+        io.eprintln(err)
+        return 1
+    }
+    io.printfln("Added ~/.local/bin to PATH in {}", rc_path)
+    return 0
+}
+
+pub fun install_toolchain(arena: *mem.Arena, self_exe: []u8, version_in: []u8, add_path: bool, skip_lsp: bool): i32 {
+    var home: []u8 = ""
+    if os.getenv("HOME", arena, &home) != 0 || len(home) == 0 {
+        io.eprintln("lunso: HOME is not set")
+        return 1
+    }
+    var bin_dir = path.join(arena, home, ".local/bin")
+    var share_dir = path.join(arena, home, ".local/share/lunso")
+    fs.create_dir_all(bin_dir) or err {
+        io.eprint("lunso: failed to create ~/.local/bin: ")
+        io.eprintln(err)
+        return 1
+    }
+    fs.create_dir_all(share_dir) or err {
+        io.eprint("lunso: failed to create ~/.local/share/lunso: ")
+        io.eprintln(err)
+        return 1
+    }
+
+    var tag = version_in
+    if len(tag) == 0 {
+        io.println("Checking latest lunsoc release...")
+        tag = fetch_latest_tag(arena, LUNSOC_API, "/tmp/lunso-latest.json")
+        if len(tag) == 0 {
+            io.eprintln("lunso: could not determine latest lunsoc release (pass --version vX.Y.Z)")
+            return 1
+        }
+    }
+    if tag[0] != 'v' {
+        tag = str.concat(arena, "v", tag)
+    }
+    var ver = tag[1..len(tag)]
+    var pkg = str.concat3(arena, "lunsoc-", ver, "-linux-x86_64")
+    var tgz_name = str.concat(arena, pkg, ".tar.gz")
+    var url = str.concat3(arena, LUNSOC_DL, tag, str.concat(arena, "/", tgz_name))
+    var tmp_tgz: []u8 = "/tmp/lunso-install.tar.gz"
+    var tmp_dir: []u8 = "/tmp/lunso-install-extract"
+
+    io.printfln("Downloading lunsoc {}...", tag)
+    var curl_cmd: [5][]u8 = ["curl", "-fsSL", url, "-o", tmp_tgz]
+    if os.run("curl", curl_cmd[0..5]) != 0 {
+        io.eprint("lunso: failed to download ")
+        io.eprintln(url)
+        return 1
+    }
+
+    _ = fs.remove_all(tmp_dir, arena)
+    fs.create_dir_all(tmp_dir) or {}
+    var tar_cmd: [5][]u8 = ["tar", "-xzf", tmp_tgz, "-C", tmp_dir]
+    if os.run("tar", tar_cmd[0..5]) != 0 {
+        io.eprintln("lunso: failed to extract archive")
+        return 1
+    }
+
+    var pkg_dir = path.join(arena, tmp_dir, pkg)
+    var src_bin = path.join(arena, pkg_dir, "lunsoc")
+    var src_obj = path.join(arena, pkg_dir, "std-linux-x86_64.o")
+    var src_std = path.join(arena, pkg_dir, "std")
+    var dst_bin = path.join(arena, bin_dir, "lunsoc")
+    var dst_obj = path.join(arena, share_dir, "std-linux-x86_64.o")
+    var dst_std = path.join(arena, share_dir, "std")
+
+    var cp1: [3][]u8 = ["cp", src_bin, dst_bin]
+    if os.run("cp", cp1[0..3]) != 0 {
+        io.eprintln("lunso: failed to install lunsoc binary")
+        return 1
+    }
+    var ch1: [3][]u8 = ["chmod", "+x", dst_bin]
+    _ = os.run("chmod", ch1[0..3])
+
+    var cp2: [3][]u8 = ["cp", src_obj, dst_obj]
+    if os.run("cp", cp2[0..3]) != 0 {
+        io.eprintln("lunso: failed to install std-linux-x86_64.o")
+        return 1
+    }
+
+    _ = fs.remove_all(dst_std, arena)
+    var cp3: [4][]u8 = ["cp", "-r", src_std, dst_std]
+    if os.run("cp", cp3[0..4]) != 0 {
+        io.eprintln("lunso: failed to install std/")
+        return 1
+    }
+
+    var ver_file = path.join(arena, share_dir, "version")
+    fs.write_file(ver_file, str.concat(arena, tag, "\n")) or {}
+
+    _ = fs.remove_file(tmp_tgz)
+    _ = fs.remove_all(tmp_dir, arena)
+
+    // Install lunso itself into ~/.local/bin if not already running from there.
+    var self_path = find_in_path(arena, self_exe)
+    var dst_self = path.join(arena, bin_dir, "lunso")
+    if len(self_path) > 0 && self_path != dst_self {
+        var cp_self: [3][]u8 = ["cp", self_path, dst_self]
+        if os.run("cp", cp_self[0..3]) == 0 {
+            var ch_self: [3][]u8 = ["chmod", "+x", dst_self]
+            _ = os.run("chmod", ch_self[0..3])
+        }
+    }
+
+    if !skip_lsp {
+        var lsp_tag = fetch_latest_tag(arena, LSP_API, "/tmp/lunso-lsp-latest.json")
+        if len(lsp_tag) > 0 {
+            var lsp_url = str.concat3(arena, "https://github.com/Funcieq/lunso-lsp/releases/download/", lsp_tag, "/lunso-lsp-linux-x86_64")
+            var dst_lsp = path.join(arena, bin_dir, "lunso-lsp")
+            var curl_lsp: [5][]u8 = ["curl", "-fsSL", lsp_url, "-o", dst_lsp]
+            if os.run("curl", curl_lsp[0..5]) == 0 {
+                var ch_lsp: [3][]u8 = ["chmod", "+x", dst_lsp]
+                _ = os.run("chmod", ch_lsp[0..3])
+                io.printfln("Installed lunso-lsp {}", lsp_tag)
+            }
+        }
+    }
+
+    io.printfln("Installed lunsoc {} to {}", tag, bin_dir)
+    io.printfln("Installed std to {}", share_dir)
+
+    if add_path {
+        return ensure_path_in_shell(arena, home)
+    }
+    return 0
+}
+
+pub fun run_doctor(arena: *mem.Arena): i32 {
+    var home: []u8 = ""
+    _ = os.getenv("HOME", arena, &home)
+    var bin_dir: []u8 = ""
+    var share_dir: []u8 = ""
+    if len(home) > 0 {
+        bin_dir = path.join(arena, home, ".local/bin")
+        share_dir = path.join(arena, home, ".local/share/lunso")
+    }
+
+    var ok = true
+    var lunsoc_bin = find_in_path(arena, "lunsoc")
+    if len(lunsoc_bin) == 0 && len(bin_dir) > 0 {
+        var cand = path.join(arena, bin_dir, "lunsoc")
+        if fs.exists(cand) { lunsoc_bin = cand }
+    }
+    if len(lunsoc_bin) > 0 {
+        io.printfln("[ok] lunsoc: {}", lunsoc_bin)
+    } else {
+        io.println("[missing] lunsoc (run 'lunso install')")
+        ok = false
+    }
+
+    var lsp_bin = find_in_path(arena, "lunso-lsp")
+    if len(lsp_bin) == 0 && len(bin_dir) > 0 {
+        var cand = path.join(arena, bin_dir, "lunso-lsp")
+        if fs.exists(cand) { lsp_bin = cand }
+    }
+    if len(lsp_bin) > 0 {
+        io.printfln("[ok] lunso-lsp: {}", lsp_bin)
+    } else {
+        io.println("[warn] lunso-lsp: not found")
+    }
+
+    var qbe_bin = find_in_path(arena, "qbe")
+    if len(qbe_bin) > 0 {
+        io.printfln("[ok] qbe: {}", qbe_bin)
+    } else {
+        io.println("[missing] qbe")
+        ok = false
+    }
+
+    var cc_bin = find_in_path(arena, "cc")
+    if len(cc_bin) > 0 {
+        io.printfln("[ok] cc: {}", cc_bin)
+    } else {
+        io.println("[missing] cc")
+        ok = false
+    }
+
+    if len(share_dir) > 0 {
+        var std_io = path.join(arena, share_dir, "std/io.lunso")
+        var std_obj = path.join(arena, share_dir, "std-linux-x86_64.o")
+        var ver_file = path.join(arena, share_dir, "version")
+        if fs.exists(std_io) {
+            io.printfln("[ok] std: {}", path.join(arena, share_dir, "std"))
+        } else {
+            io.println("[warn] std not found in ~/.local/share/lunso/std")
+        }
+        if fs.exists(std_obj) {
+            io.printfln("[ok] std-linux-x86_64.o: {}", std_obj)
+        } else {
+            io.println("[warn] std-linux-x86_64.o not found in ~/.local/share/lunso")
+        }
+        if fs.exists(ver_file) {
+            var v = fs.read_file(ver_file, arena) or ""
+            io.printfln("[info] installed toolchain: {}", str.trim(v))
+        }
+    }
+
+    var path_env: []u8 = ""
+    if os.getenv("PATH", arena, &path_env) == 0 && len(bin_dir) > 0 {
+        if path_contains_dir(path_env, bin_dir) {
+            io.printfln("[ok] {} is in PATH", bin_dir)
+        } else {
+            io.printfln("[warn] {} is not in PATH (run 'lunso path')", bin_dir)
+        }
+    }
+
+    if ok { return 0 }
+    return 1
+}
